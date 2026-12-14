@@ -1,0 +1,23 @@
+name: Agent watchdog
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  ensure:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure a P2 agent run is always active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LIVE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow agent.yml --limit 20 --json status --jq '[.[]|select(.status!="completed")]|length')
+          echo "active/queued agent runs: $LIVE"
+          if [ "$LIVE" -eq 0 ]; then
+            gh workflow run agent.yml --repo "$GITHUB_REPOSITORY" --ref main && echo "dispatched agent"
+          fi

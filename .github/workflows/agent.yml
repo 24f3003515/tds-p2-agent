@@ -1,0 +1,44 @@
+name: P2 Telegram agent
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # safety net; each long run queues its own successor
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/agent.yml", "agent.py", "solver.py"]
+
+concurrency:
+  group: p2-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # lets each run queue its own successor
+  models: read    # unlocks GitHub Models for the built-in GITHUB_TOKEN
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -q telethon
+      - name: Queue the next agent run (waits until this one ends)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+        run: |
+          if [ -z "$TG_SESSION" ]; then echo "no telegram secrets; not chaining"; exit 0; fi
+          gh workflow run agent.yml --repo "$GITHUB_REPOSITORY" --ref main && echo "next run queued"
+      - name: Run Telegram agent
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python agent.py
