@@ -9,18 +9,25 @@ jobs:
   t:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Test solver.chat via GitHub Models
+      - name: Debug GitHub Models raw response
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           python - <<'PY'
-          import solver
-          out = solver.chat([{"role": "user", "content": "Reply with exactly: MODELS_OK"}])
-          print("MODEL_REPLY_START")
-          print(out)
-          print("MODEL_REPLY_END")
+          import json, os, urllib.request, urllib.error
+          token = os.environ["GITHUB_TOKEN"]
+          for model in ["openai/gpt-4o-mini", "openai/gpt-4o"]:
+              body = {"model": model, "messages": [{"role": "user", "content": "Reply with exactly: MODELS_OK"}], "temperature": 0}
+              req = urllib.request.Request("https://models.github.ai/inference/chat/completions",
+                  data=json.dumps(body).encode(), method="POST",
+                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      raw = r.read()
+                      print("STATUS", r.status, "CT", r.headers.get("content-type"))
+                      print("BODY", repr(raw[:600]))
+              except urllib.error.HTTPError as e:
+                  print("HTTPERR", model, e.code, repr(e.read()[:600]))
+              except Exception as e:
+                  print("EXC", model, type(e).__name__, str(e)[:300])
           PY
