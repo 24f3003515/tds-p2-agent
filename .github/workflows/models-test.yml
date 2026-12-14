@@ -1,0 +1,16 @@
+name: Models test
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  models: read
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call GitHub Models
+        run: |
+          curl -sS -X POST https://models.github.ai/inference/chat/completions \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Content-Type: application/json" \
+            -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Reply with exactly: MODELS_OK"}]}'
