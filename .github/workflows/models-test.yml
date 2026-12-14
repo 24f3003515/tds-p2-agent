@@ -3,14 +3,24 @@ on:
   push:
   workflow_dispatch:
 permissions:
+  contents: read
   models: read
 jobs:
   t:
     runs-on: ubuntu-latest
     steps:
-      - name: Call GitHub Models
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test solver.chat via GitHub Models
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          curl -sS -X POST https://models.github.ai/inference/chat/completions \
-            -H "Authorization: Bearer ${{ github.token }}" \
-            -H "Content-Type: application/json" \
-            -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"Reply with exactly: MODELS_OK"}]}'
+          python - <<'PY'
+          import solver
+          out = solver.chat([{"role": "user", "content": "Reply with exactly: MODELS_OK"}])
+          print("MODEL_REPLY_START")
+          print(out)
+          print("MODEL_REPLY_END")
+          PY
