@@ -1,10 +1,15 @@
-"""Solve one task message with an LLM + shell tool loop (GitHub Models free tier)."""
-import json, os, re, subprocess, time, urllib.error, urllib.request
+"""Solve one task message with an LLM + shell tool loop.
 
-ENDPOINT = os.environ.get("MODELS_ENDPOINT", "https://models.github.ai/inference/chat/completions")
-TOKEN = os.environ.get("GITHUB_TOKEN", "")
-MODELS = [m.strip() for m in os.environ.get(
-    "MODEL_ORDER", "openai/gpt-4o-mini,openai/gpt-4o,openai/gpt-4.1").split(",") if m.strip()]
+Providers (first available is used):
+  1. Google Gemini REST API   (GEMINI_API_KEY secret, free tier) - fast
+  2. Pollinations text API    (no key, rate-limited) - fallback
+"""
+import json, os, re, subprocess, time, urllib.error, urllib.parse, urllib.request
+
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODELS", "gemini-flash-latest,gemini-2.5-flash,gemini-2.0-flash").split(",") if m.strip()]
+POLLI_MODEL = os.environ.get("POLLINATIONS_MODEL", "openai").strip()
 WORKDIR = os.environ.get("AGENT_WORKDIR", "/tmp/work")
 MAX_STEPS = int(os.environ.get("MAX_STEPS", "12"))
 CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT", "60"))
@@ -40,44 +45,91 @@ use: printf '%s' 'the exact line' > file.txt
 """
 
 
-def _post(messages, model, timeout=120):
-    body = {"model": model, "messages": messages, "temperature": 0}
-    req = urllib.request.Request(ENDPOINT, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Authorization": "Bearer " + TOKEN,
-                                          "Content-Type": "application/json",
-                                          "Accept": "application/json",
-                                          "User-Agent": "tds-p2-agent"})
+def _post_json(url, body, headers, timeout=90):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read())
-        return 200, data["choices"][0]["message"]["content"]
+            return r.status, r.read().decode("utf-8", "ignore")
     except urllib.error.HTTPError as e:
         try:
-            return e.code, e.read().decode("utf-8", "ignore")[:500]
+            return e.code, e.read().decode("utf-8", "ignore")
         except Exception:
             return e.code, ""
     except Exception as e:
         return -1, f"{type(e).__name__}: {e}"
 
 
+def _gemini(messages):
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    contents = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        role = "model" if m["role"] == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": m["content"]}]})
+    body = {"contents": contents,
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 2048}}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
+    last = None
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        code, raw = _post_json(url, body, {"Content-Type": "application/json",
+                                           "Accept": "application/json",
+                                           "x-goog-api-key": GEMINI_KEY})
+        if code == 200:
+            try:
+                d = json.loads(raw)
+                parts = d["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts).strip()
+                if text:
+                    return text
+                last = f"{model}: empty response"
+            except Exception as e:
+                last = f"{model}: parse {type(e).__name__}"
+        else:
+            last = f"{model} HTTP {code}: {raw[:200]}"
+    raise RuntimeError("gemini failed: " + str(last))
+
+
+def _pollinations(messages):
+    body = {"model": POLLI_MODEL, "messages": messages, "temperature": 0}
+    for attempt in range(4):
+        code, raw = _post_json("https://text.pollinations.ai/openai", body,
+                               {"Content-Type": "application/json", "Accept": "application/json"}, timeout=90)
+        if code == 200:
+            try:
+                d = json.loads(raw)
+                text = d["choices"][0]["message"]["content"].strip()
+                if text:
+                    return text
+            except Exception:
+                if raw.strip() and not raw.lstrip().startswith("<"):
+                    return raw.strip()
+            raise RuntimeError("pollinations bad response")
+        m = re.search(r"Retry after (\d+)\s*s", raw) or re.search(r'"timestamp"', raw)
+        wait = int(m.group(1)) + 3 if (m and m.lastindex) else 50
+        time.sleep(min(wait, 60))
+    raise RuntimeError("pollinations rate limited")
+
+
 def chat(messages):
     last = None
-    for attempt in range(3):
-        for model in MODELS:
-            code, content = _post(messages, model)
-            if code == 200 and content:
-                return content
-            last = f"{model} HTTP {code}: {content[:160]}"
-            if code in (401, 403):
-                break
-        time.sleep(2 * (attempt + 1))
-    raise RuntimeError("model call failed: " + str(last))
+    if GEMINI_KEY:
+        try:
+            return _gemini(messages)
+        except Exception as e:
+            last = e
+    try:
+        return _pollinations(messages)
+    except Exception as e:
+        last = e
+    raise RuntimeError("all LLM providers failed: " + str(last))
 
 
 def _safe_env():
-    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-           "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
-    return env
+    return {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 
 
 def run_cmd(cmd):
